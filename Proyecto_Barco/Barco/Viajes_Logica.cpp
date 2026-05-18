@@ -3,6 +3,8 @@
 
 #include "Viajes_Logica.h"
 #include "GPS_Neo_6M.h"
+#include "ESCMotor.h"
+#include "TimonSistema.h"
 #include "Servos.h"
 
 #include <SPIFFS.h>
@@ -16,7 +18,7 @@ Coordenada cebo2 = { 0, 0, false };
 EstadoNavegacion navState = IDLE;
 
 // ---------- PARAMETROS CONFIGURABLES ----------
-int distProximidad = 3;    // metros de proximidad (default 3m)
+int distProximidad = 3;    // metros de proximidad (default 3 m)
 int pausaMotor     = 0;    // segundos de pausa en cada punto (default 0)
 
 #define PARAMS_FILE "/viaje_params.dat"
@@ -58,20 +60,11 @@ void loadPointsFromSPIFFS() {
     File f = SPIFFS.open(POINTS_FILE, FILE_READ);
     if (!f) return;
     PointsData p;
-    if (f.read((uint8_t*)&p, sizeof(p)) != sizeof(p)) {
-        f.close();
-        return;
-    }
+    if (f.read((uint8_t*)&p, sizeof(p)) != sizeof(p)) { f.close(); return; }
     f.close();
-    home.lat   = p.homeLat;
-    home.lng   = p.homeLng;
-    home.valid = p.homeValid;
-    cebo1.lat  = p.c1Lat;
-    cebo1.lng  = p.c1Lng;
-    cebo1.valid = p.c1Valid;
-    cebo2.lat  = p.c2Lat;
-    cebo2.lng  = p.c2Lng;
-    cebo2.valid = p.c2Valid;
+    home.lat    = p.homeLat;  home.lng    = p.homeLng;  home.valid  = p.homeValid;
+    cebo1.lat   = p.c1Lat;   cebo1.lng   = p.c1Lng;   cebo1.valid = p.c1Valid;
+    cebo2.lat   = p.c2Lat;   cebo2.lng   = p.c2Lng;   cebo2.valid = p.c2Valid;
     Serial.printf("Puntos cargados: home=%d c1=%d c2=%d\n", home.valid, cebo1.valid, cebo2.valid);
 }
 
@@ -94,35 +87,27 @@ void loadParamsViaje() {
     distProximidad = constrain(p.dist,  1, 30);
     pausaMotor     = constrain(p.pausa, 0, 30);
     Serial.printf("Params viaje cargados: dist=%dm pausa=%ds\n", distProximidad, pausaMotor);
-    
-    // Cargar puntos tambien al inicio
+
     loadPointsFromSPIFFS();
 }
 
 // ---------- HISTORIAL VIAJE ACTUAL ----------
 HistPoint    history[MAX_HIST];
-int          histCount    = 0;
+int          histCount = 0;
 
-// Distancia minima entre puntos del historial (metros)
-// Evita acumulacion de ruido GPS cuando el barco esta parado
-#define HIST_MIN_DIST_M   3.0
-#define HIST_MIN_SPEED    0.3   // km/h minimo para considerar movimiento
+#define HIST_MIN_DIST_M  3.0
+#define HIST_MIN_SPEED   0.3   // km/h minimo para considerar movimiento
 
 static void addHistoryPoint() {
     if (!gps.location.isValid()) return;
     double spd = gps.speed.isValid() ? gps.speed.kmph() : 0;
-
-    // No añadir si velocidad demasiado baja (ruido GPS parado)
     if (spd < HIST_MIN_SPEED && histCount > 0) return;
-
-    // No añadir si la distancia al ultimo punto es menor que el umbral
     if (histCount > 0) {
         double dist = haversine(smoothLat, smoothLng,
                                 history[histCount-1].lat,
                                 history[histCount-1].lng);
         if (dist < HIST_MIN_DIST_M) return;
     }
-
     HistPoint p = { smoothLat, smoothLng };
     if (histCount < MAX_HIST) {
         history[histCount++] = p;
@@ -133,25 +118,25 @@ static void addHistoryPoint() {
 }
 
 // ---------- ESTADISTICAS ----------
-double        totalDist   = 0;
-double        maxSpeed    = 0;
-double        sumSpeed    = 0;
+double        totalDist    = 0;
+double        maxSpeed     = 0;
+double        sumSpeed     = 0;
 int           speedSamples = 0;
-double        lastLat     = 0, lastLng = 0;
-unsigned long tripStartMs = 0;
+double        lastLat      = 0, lastLng = 0;
+unsigned long tripStartMs  = 0;
 
 // ---------- HAVERSINE ----------
 double haversine(double lat1, double lng1, double lat2, double lng2) {
     const double R = 6371000.0;
     double dLat = radians(lat2 - lat1);
     double dLng = radians(lng2 - lng1);
-    double a = sin(dLat / 2) * sin(dLat / 2) +
-               cos(radians(lat1)) * cos(radians(lat2)) *
-               sin(dLng / 2) * sin(dLng / 2);
-    return R * 2 * atan2(sqrt(a), sqrt(1 - a));
+    double a = sin(dLat/2)*sin(dLat/2) +
+               cos(radians(lat1))*cos(radians(lat2))*
+               sin(dLng/2)*sin(dLng/2);
+    return R * 2 * atan2(sqrt(a), sqrt(1-a));
 }
 
-// ---------- SPIFFS - ULTIMOS 2 VIAJES ----------
+// ---------- SPIFFS — ULTIMOS 2 VIAJES ----------
 void saveCurrentTrip() {
     if (SPIFFS.exists("/viaje1.json")) SPIFFS.remove("/viaje1.json");
     if (SPIFFS.exists("/viaje0.json")) SPIFFS.rename("/viaje0.json", "/viaje1.json");
@@ -184,7 +169,7 @@ String loadTrip(const char* path) {
 }
 
 // ---------- PAUSA NO BLOQUEANTE ----------
-uint8_t       pausandoEn   = 0;
+uint8_t       pausandoEn    = 0;
 unsigned long pausaInicioMs = 0;
 
 // ---------- LOOP PRINCIPAL DE VIAJE ----------
@@ -203,33 +188,29 @@ void LoopViajesLogica() {
     }
 
     // --- PAUSA NO BLOQUEANTE ---
-    // Si hay pausa activa, esperamos sin bloquear el loop
     if (pausandoEn > 0) {
         unsigned long pausaMs = (unsigned long)pausaMotor * 1000UL;
         if (millis() - pausaInicioMs < pausaMs) {
-            // Todavia en pausa: mantener motor parado y timon centrado
+            // Todavia en pausa: motor parado y timon centrado
             setMotorPct(0);
             servoTimon.writeMicroseconds(1500);
             return;
         }
-        // Pausa terminada: continuar segun donde estabamos
+        // Pausa terminada: avanzar al siguiente estado
         uint8_t dondeParamos = pausandoEn;
         pausandoEn = 0;
 
         if (dondeParamos == 1) {
-            // Cebo1 disparado -> ir a cebo2
             setCebo1(true);
             navState      = GOING_CEBO2;
             targetBearing = calcBearing(smoothLat, smoothLng, cebo2.lat, cebo2.lng);
             setMotorPct(throttleMax);
         } else if (dondeParamos == 2) {
-            // Cebo2 disparado -> volver a home
             setCebo2(true);
             navState      = RETURNING;
             targetBearing = calcBearing(smoothLat, smoothLng, home.lat, home.lng);
             setMotorPct(throttleMax);
         } else if (dondeParamos == 3) {
-            // Home alcanzado -> viaje completado
             navState     = ARRIVED;
             motorRunning = false;
             setMotorPct(0);
@@ -243,7 +224,6 @@ void LoopViajesLogica() {
     if (navState == GOING_CEBO1 && cebo1.valid) {
         targetBearing = calcBearing(smoothLat, smoothLng, cebo1.lat, cebo1.lng);
         double dist = haversine(smoothLat, smoothLng, cebo1.lat, cebo1.lng);
-        // Freno progresivo en los ultimos 50m, piso = throttleMin
         if (dist < 50) setMotorPct(max(throttleMin, (int)(throttleMax * dist / 50.0)));
         if (dist <= distProximidad && !cebo1Disparado) {
             cebo1Disparado = true;
@@ -276,6 +256,5 @@ void LoopViajesLogica() {
             pausaInicioMs = millis();
         }
     }
-
-    if (motorRunning) updateTimon();
+    // NOTA: updateTimon() NO se llama aqui. Lo gestiona el timer de 50 Hz en Barco.ino
 }

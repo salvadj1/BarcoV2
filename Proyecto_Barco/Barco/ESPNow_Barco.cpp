@@ -9,6 +9,8 @@ uint8_t macPlaya[6] = { 0x40, 0x22, 0xD8, 0x05, 0x05, 0xAC };
 #include "GPS_Neo_6M.h"
 #include "GY273_Module.h"
 #include "Viajes_Logica.h"
+#include "ESCMotor.h"
+#include "TimonSistema.h"
 #include "Servos.h"
 
 // ---------- CALLBACK: COMANDO RECIBIDO DESDE PLAYA ----------
@@ -20,10 +22,9 @@ void onComandoRecibido(const uint8_t* mac, const uint8_t* data, int len) {
     switch (cmd.tipo) {
 
     case CMD_JOYSTICK:
-        // Aceptar control manual en IDLE y en ARRIVED (para poder recolocar el barco al llegar)
+        // Aceptar control manual en IDLE y en ARRIVED
         if (navState == IDLE || navState == ARRIVED) {
             if (navState == ARRIVED) {
-                // Salir de ARRIVED para permitir movimiento manual
                 navState     = IDLE;
                 motorRunning = false;
             }
@@ -50,7 +51,7 @@ void onComandoRecibido(const uint8_t* mac, const uint8_t* data, int len) {
     case CMD_START_TRIP:
         if (!home.valid || !cebo1.valid || !cebo2.valid) break;
         modoManual = false; joySteer = 0;
-        pausandoEn = 0;  // cancelar pausa si habia alguna activa
+        pausandoEn = 0;
         navState = GOING_CEBO1; histCount = 0; totalDist = 0;
         maxSpeed = 0; sumSpeed = 0; speedSamples = 0;
         lastLat = smoothLat; lastLng = smoothLng;
@@ -63,7 +64,9 @@ void onComandoRecibido(const uint8_t* mac, const uint8_t* data, int len) {
 
     case CMD_STOP_TRIP:
         if (histCount > 2) saveCurrentTrip();
-        pausandoEn   = 0;  // cancelar cualquier pausa activa
+        pausandoEn   = 0;
+        setCebo1(false);   // cerrar cebos al detener
+        setCebo2(false);
         navState     = IDLE; motorRunning = false; modoManual = false; joySteer = 0;
         setMotorPct(0); servoTimon.writeMicroseconds(1500);
         break;
@@ -74,9 +77,8 @@ void onComandoRecibido(const uint8_t* mac, const uint8_t* data, int len) {
         break;
 
     case CMD_TRIM:
-        // cmd.trimTimon viene en decimas de grado (-150..150)
         trimTimon = constrain(cmd.trimTimon / 10.0f, -15.0f, 15.0f);
-        saveTrim();   // persiste en SPIFFS via Servos.cpp
+        saveTrim();
         break;
 
     case CMD_INVERT_TIMON:
@@ -124,7 +126,6 @@ void SetupESPNowBarco() {
 
     Serial.println("ESP-NOW BARCO OK");
     Serial.print("MAC Barco: "); Serial.println(WiFi.macAddress());
-    // Nota: el trim se carga en SetupServos() via loadTrim()
 }
 
 // ---------- ENVIAR TELEMETRIA ----------
@@ -133,15 +134,13 @@ void EnviarTelemetria() {
 
     bool fix = gps.location.isValid();
     t.fix    = fix;
-    // Mandar siempre la última posición conocida (smoothLat se actualiza solo con fix)
-    // Así la web puede mostrar el barco aunque el fix se pierda momentáneamente
     t.lat    = (float)smoothLat;
     t.lng    = (float)smoothLng;
-    t.speed  = gps.speed.isValid()    ? (float)gps.speed.kmph()     : 0;
-    t.course = courseValid            ? (float)currentCourse         : 0;
-    t.alt    = gps.altitude.isValid() ? (float)gps.altitude.meters() : 0;
+    t.speed  = gps.speed.isValid()    ? (float)gps.speed.kmph()      : 0;
+    t.course = courseValid            ? (float)currentCourse          : 0;
+    t.alt    = gps.altitude.isValid() ? (float)gps.altitude.meters()  : 0;
     t.sats   = gps.satellites.isValid() ? (uint8_t)gps.satellites.value() : 0;
-    t.hdop   = gps.hdop.isValid()     ? (float)gps.hdop.hdop()      : 99.9f;
+    t.hdop   = gps.hdop.isValid()     ? (float)gps.hdop.hdop()       : 99.9f;
 
     t.navState       = (uint8_t)navState;
     t.cebo1Abierto   = cebo1Abierto;
@@ -167,23 +166,22 @@ void EnviarTelemetria() {
         t.timeS = gps.time.second();
     }
 
-    t.throttleMax   = throttleMax;
-    t.throttleMin   = throttleMin;
-    t.motorRunning  = motorRunning;
+    t.throttleMax    = throttleMax;
+    t.throttleMin    = throttleMin;
+    t.motorRunning   = motorRunning;
     t.motorPctActual = motorPctActual;
-    // Calcular angulo real desde currentTimonUs (1500=centro, 1500+grados*11.1)
-    t.timonAngle   = (int)((currentTimonUs - 1500) / 11.1f);
-    t.invertirTimon = invertirTimon;
-    t.trimTimon     = (int)(trimTimon * 10.0f);
+    t.timonAngle     = (int)((currentTimonUs - 1500) / 11.1f);
+    t.invertirTimon  = invertirTimon;
+    t.trimTimon      = (int)(trimTimon * 10.0f);
     t.targetBearing  = (float)targetBearing;
     t.distProximidad = distProximidad;
     t.pausaMotor     = pausaMotor;
-    t.calibProgress = gy273CalibProgress;
-    t.calibOK       = gy273CalibOK;
-    t.calibOffsetX  = gy273OffsetX;
-    t.calibOffsetY  = gy273OffsetY;
-    t.calibScaleX   = gy273ScaleX;
-    t.calibScaleY   = gy273ScaleY;
+    t.calibProgress  = gy273CalibProgress;
+    t.calibOK        = gy273CalibOK;
+    t.calibOffsetX   = gy273OffsetX;
+    t.calibOffsetY   = gy273OffsetY;
+    t.calibScaleX    = gy273ScaleX;
+    t.calibScaleY    = gy273ScaleY;
 
     esp_now_send(macPlaya, (uint8_t*)&t, sizeof(TelemetriaBarco));
 }
